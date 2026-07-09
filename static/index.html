@@ -498,6 +498,24 @@ function getUserId() {
 }
 const USER_ID = getUserId();
 
+const SETTINGS_STORAGE_KEY = 'thesis_api_settings';
+
+function loadLocalApiSettings() {
+  try {
+    return JSON.parse(localStorage.getItem(SETTINGS_STORAGE_KEY) || '{}') || {};
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalApiSettings(settings) {
+  localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+}
+
+function clearLocalApiSettings() {
+  localStorage.removeItem(SETTINGS_STORAGE_KEY);
+}
+
 // Wrapper for fetch that always includes user ID header
 function apiFetch(url, opts = {}) {
   opts.headers = opts.headers || {};
@@ -868,10 +886,17 @@ async function sendMessage(text) {
   appendMessage('user', text);
   const thinkingEl = appendThinking();
   try {
+    const apiSettings = loadLocalApiSettings();
+    const payload = { message: text, conversation_id: currentConvId };
+    if (apiSettings.provider) payload.provider = apiSettings.provider;
+    if (apiSettings.api_key) payload.api_key = apiSettings.api_key;
+    if (apiSettings.base_url) payload.base_url = apiSettings.base_url;
+    if (apiSettings.model) payload.model = apiSettings.model;
+
     const resp = await apiFetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message: text, conversation_id: currentConvId }),
+      body: JSON.stringify(payload),
     });
     const data = await resp.json();
     thinkingEl.remove();
@@ -904,6 +929,11 @@ async function uploadPDF(input) {
   const formData = new FormData();
   formData.append('file', file);
   formData.append('conversation_id', currentConvId);
+  const apiSettings = loadLocalApiSettings();
+  if (apiSettings.provider) formData.append('provider', apiSettings.provider);
+  if (apiSettings.api_key) formData.append('api_key', apiSettings.api_key);
+  if (apiSettings.base_url) formData.append('base_url', apiSettings.base_url);
+  if (apiSettings.model) formData.append('model', apiSettings.model);
   try {
     const resp = await apiFetch('/api/upload-pdf', { method: 'POST', body: formData });
     const data = await resp.json();
@@ -1240,16 +1270,25 @@ async function openSettings() {
       _providerDefaults[p.id] = { base_url: p.base_url, model: p.model };
     });
 
-    document.getElementById('settingsProvider').value = sett.provider || 'github';
+    const localSett = loadLocalApiSettings();
+    const effectiveSett = { ...sett, ...localSett };
+    if (localSett.api_key) {
+      effectiveSett.api_key_set = true;
+      effectiveSett.api_key_masked = localSett.api_key.length > 8
+        ? `${localSett.api_key.slice(0, 4)}...${localSett.api_key.slice(-4)}`
+        : '****';
+    }
+
+    document.getElementById('settingsProvider').value = effectiveSett.provider || 'github';
     document.getElementById('settingsApiKey').value = '';
-    document.getElementById('settingsApiKey').placeholder = sett.api_key_set ? `Current: ${sett.api_key_masked} (leave blank to keep)` : 'Paste your API key here...';
-    document.getElementById('settingsBaseUrl').value = sett.base_url || '';
-    document.getElementById('settingsModel').value = sett.model || '';
+    document.getElementById('settingsApiKey').placeholder = effectiveSett.api_key_set ? `Current: ${effectiveSett.api_key_masked} (leave blank to keep)` : 'Paste your API key here...';
+    document.getElementById('settingsBaseUrl').value = effectiveSett.base_url || '';
+    document.getElementById('settingsModel').value = effectiveSett.model || '';
 
     const status = document.getElementById('settingsStatus');
-    if (sett.api_key_set) {
+    if (effectiveSett.api_key_set) {
       status.className = 'settings-status connected';
-      status.textContent = `Your own API key is active (${sett.provider}). You have your own quota.`;
+      status.textContent = `Your own API key is active (${effectiveSett.provider}). You have your own quota.`;
     } else {
       status.className = 'settings-status default';
       status.textContent = 'Using server default key. Set your own key for independent quota.';
@@ -1314,6 +1353,16 @@ async function saveSettings() {
     });
     const data = await resp.json();
     if (resp.ok) {
+      const existing = loadLocalApiSettings();
+      const defaults = _providerDefaults[provider] || {};
+      const nextLocal = {
+        ...existing,
+        provider,
+        base_url: baseUrl || defaults.base_url || '',
+        model: model || defaults.model || '',
+      };
+      if (apiKey) nextLocal.api_key = apiKey;
+      saveLocalApiSettings(nextLocal);
       showToast(data.message || 'Settings saved');
       closeSettings();
     } else {
@@ -1329,6 +1378,7 @@ async function clearSettings() {
   try {
     const resp = await apiFetch('/api/settings', { method: 'DELETE' });
     const data = await resp.json();
+    clearLocalApiSettings();
     showToast(data.message || 'Settings cleared');
     closeSettings();
   } catch {

@@ -198,30 +198,41 @@ def _save_user_settings(user_id: str, settings: dict) -> None:
         pass
 
 
-def get_agent(user_id: str) -> ThesisAI:
-    """Return (or create) a per-user agent instance using their own API key."""
+def get_agent(
+    user_id: str,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+) -> ThesisAI:
+    """Return (or create) a per-user agent instance using the active API settings."""
     settings = _load_user_settings(user_id)
-    api_key = settings.get("api_key", "") or None
-    base_url = settings.get("base_url", "") or None
-    model = settings.get("model", "") or None
+    stored_api_key = settings.get("api_key", "") or None
+    stored_base_url = settings.get("base_url", "") or None
+    stored_model = settings.get("model", "") or None
+
+    effective_api_key = api_key if api_key is not None else stored_api_key
+    effective_base_url = base_url if base_url is not None else stored_base_url
+    effective_model = model if model is not None else stored_model
 
     if user_id not in _agents:
         mem_file = _user_memory_file(user_id)
         _agents[user_id] = ThesisAI(
             memory_file=mem_file,
-            api_key=api_key,
-            base_url=base_url,
-            model=model,
+            api_key=effective_api_key,
+            base_url=effective_base_url,
+            model=effective_model,
         )
     else:
         # If settings changed, update the existing agent's client
         agent = _agents[user_id]
         current_key = getattr(agent, "_api_key", None)
         current_url = getattr(agent, "_base_url", None)
-        new_key = api_key or config.GITHUB_TOKEN
-        new_url = base_url or config.GITHUB_BASE_URL
-        if current_key != new_key or current_url != new_url:
-            agent.update_client(new_key, new_url, model)
+        current_model = getattr(agent, "model", None)
+        new_key = effective_api_key or config.GITHUB_TOKEN
+        new_url = effective_base_url or config.GITHUB_BASE_URL
+        new_model = effective_model or config.GITHUB_MODEL
+        if current_key != new_key or current_url != new_url or current_model != new_model:
+            agent.update_client(new_key, new_url, new_model)
     return _agents[user_id]
 
 
@@ -321,7 +332,11 @@ def chat():
     if not conv_id:
         return jsonify({"error": "No conversation_id"}), 400
 
-    ai = get_agent(uid)
+    api_key = data.get("api_key", "").strip() or None
+    base_url = data.get("base_url", "").strip() or None
+    model = data.get("model", "").strip() or None
+
+    ai = get_agent(uid, api_key=api_key, base_url=base_url, model=model)
 
     # Handle slash commands server-side
     if user_message.startswith("/"):
@@ -476,7 +491,11 @@ def upload_pdf():
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         return jsonify({"error": "Please upload a PDF file"}), 400
 
-    ai = get_agent(uid)
+    api_key = request.form.get("api_key", "").strip() or None
+    base_url = request.form.get("base_url", "").strip() or None
+    model = request.form.get("model", "").strip() or None
+
+    ai = get_agent(uid, api_key=api_key, base_url=base_url, model=model)
 
     # Save temporarily
     upload_dir = os.path.join(_BASE_DATA_DIR, "user_data", uid, "uploads")
