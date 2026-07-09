@@ -1208,10 +1208,8 @@ def get_bibliography(style):
 
 if __name__ == "__main__":
     if not config.GITHUB_TOKEN:
-        print("Error: GITHUB_TOKEN not set.")
-        print("Get a token at: https://github.com/settings/tokens")
-        print("Then add it to your .env file.")
-        exit(1)
+        print("Warning: GITHUB_TOKEN not set.")
+        print("The app will still start, but AI requests will fail until you add a token in .env.")
 
     print("\n  ThesisAI is running!")
     print("  Open http://localhost:5000 in your browser.\n")
