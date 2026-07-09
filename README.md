@@ -122,3 +122,8 @@ Each user can set their **own API key** via the **Settings** button in the UI. T
 - **Frontend:** Vanilla HTML/CSS/JS
 - **AI:** OpenAI-compatible API (GitHub Models, OpenAI, Groq, etc.)
 - **Hosting:** Vercel (serverless)
+
+## Vercel Deployment
+
+This project is configured for Vercel's Python runtime with `api/index.py` as the entrypoint.
+Python 3.12 or newer is recommended.
