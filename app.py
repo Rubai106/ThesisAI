@@ -20,7 +20,10 @@ from agent.export import (
     generate_bibliography_file,
 )
 
-app = Flask(__name__, static_folder="static")
+_PROJECT_ROOT = os.path.dirname(__file__)
+_STATIC_DIR = os.path.join(_PROJECT_ROOT, "static")
+
+app = Flask(__name__, static_folder=_STATIC_DIR)
 app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50MB upload limit
 
 # Per-user agent instances and last responses
@@ -240,7 +243,7 @@ def get_agent(
 
 @app.route("/")
 def index():
-    return send_from_directory("static", "index.html")
+    return send_from_directory(_STATIC_DIR, "index.html")
 
 
 # ── API Key Settings ─────────────────────────────────────────────
