@@ -8,10 +8,14 @@ from datetime import datetime
 from typing import Optional
 
 try:
-    import fitz  # PyMuPDF
+    import pymupdf as fitz  # PyMuPDF (fitz is the deprecated alias)
     HAS_FITZ = True
 except ImportError:
-    HAS_FITZ = False
+    try:
+        import fitz
+        HAS_FITZ = True
+    except ImportError:
+        HAS_FITZ = False
 
 try:
     from docx import Document
@@ -29,13 +33,14 @@ else:
     DRAFTS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "drafts")
 
 
-def ensure_drafts_dir() -> str:
-    """Create drafts directory if it doesn't exist."""
+def ensure_drafts_dir(drafts_dir: str = "") -> str:
+    """Create a drafts directory if it doesn't exist and return it."""
+    target = drafts_dir or DRAFTS_DIR
     try:
-        os.makedirs(DRAFTS_DIR, exist_ok=True)
+        os.makedirs(target, exist_ok=True)
     except OSError:
         pass
-    return DRAFTS_DIR
+    return target
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -48,7 +53,9 @@ def extract_pdf_text(filepath: str, max_pages: int = 50) -> str:
     Returns the full text content, truncated if very long.
     """
     if not HAS_FITZ:
-        return "[Error: PyMuPDF is not available in this environment. PDF reading is disabled.]"
+        raise RuntimeError(
+            "PyMuPDF is not available in this environment. PDF reading is disabled."
+        )
     doc = fitz.open(filepath)
     pages = []
     for i, page in enumerate(doc):
@@ -97,21 +104,25 @@ def save_draft_markdown(content: str, filename: str = "", drafts_dir: str = "") 
 #  EXPORT TO WORD (.docx)
 # ══════════════════════════════════════════════════════════════════
 
-def export_to_word(content: str, filename: str = "", title: str = "") -> str:
+def export_to_word(content: str, filename: str = "", title: str = "",
+                   drafts_dir: str = "") -> str:
     """Convert markdown content to a Word document.
 
-    Returns the full path of the saved .docx file.
+    Returns the full path of the saved .docx file.  Raises RuntimeError
+    when python-docx is unavailable (never returns an error as a path).
     """
     if not HAS_DOCX:
-        return "[Error: python-docx is not available in this environment. Word export is disabled.]"
-    ensure_drafts_dir()
+        raise RuntimeError(
+            "python-docx is not available in this environment. Word export is disabled."
+        )
+    target_dir = ensure_drafts_dir(drafts_dir)
     if not filename:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         filename = f"thesis_{timestamp}.docx"
     if not filename.endswith(".docx"):
         filename += ".docx"
 
-    filepath = os.path.join(DRAFTS_DIR, _sanitize_filename(filename))
+    filepath = os.path.join(target_dir, _sanitize_filename(filename))
 
     doc = Document()
 
@@ -215,19 +226,19 @@ def _add_formatted_text(para, text: str) -> None:
 # ══════════════════════════════════════════════════════════════════
 
 def export_to_latex(content: str, filename: str = "", title: str = "",
-                    author: str = "Student Name") -> str:
+                    author: str = "Student Name", drafts_dir: str = "") -> str:
     """Convert markdown content to a LaTeX document.
 
     Returns the full path of the saved .tex file.
     """
-    ensure_drafts_dir()
+    target_dir = ensure_drafts_dir(drafts_dir)
     if not filename:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         filename = f"thesis_{timestamp}.tex"
     if not filename.endswith(".tex"):
         filename += ".tex"
 
-    filepath = os.path.join(DRAFTS_DIR, _sanitize_filename(filename))
+    filepath = os.path.join(target_dir, _sanitize_filename(filename))
 
     latex = _markdown_to_latex(content, title=title, author=author)
     with open(filepath, "w", encoding="utf-8") as f:
@@ -348,21 +359,23 @@ def _latex_escape(text: str) -> str:
 # ══════════════════════════════════════════════════════════════════
 
 def _sanitize_filename(name: str) -> str:
-    """Remove unsafe characters from filenames."""
-    return re.sub(r'[<>:"/\\|?*]', "_", name).strip()
+    """Reduce a name to a safe bare filename (no directories, no traversal)."""
+    base = os.path.basename(str(name).replace("\\", "/"))
+    base = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", base).strip().lstrip(".")
+    return base or "untitled"
 
 
 # ══════════════════════════════════════════════════════════════════
 #  EXPORT FULL CONVERSATION
 # ══════════════════════════════════════════════════════════════════
 
-def export_conversation(conv: dict, fmt: str = "markdown") -> str:
+def export_conversation(conv: dict, fmt: str = "markdown", drafts_dir: str = "") -> str:
     """Export a full conversation (dict with 'messages') to a file.
 
     Supports: 'markdown', 'word', 'latex'.
     Returns the path to the saved file.
     """
-    ensure_drafts_dir()
+    ensure_drafts_dir(drafts_dir)
     title = conv.get("title", "Conversation")
     messages = conv.get("messages", [])
 
@@ -379,53 +392,79 @@ def export_conversation(conv: dict, fmt: str = "markdown") -> str:
 
     md_content = "\n".join(md_parts)
 
-    conv_id = conv.get("id", "export")
+    conv_id = _sanitize_filename(str(conv.get("id", "export")))
     if fmt == "word":
         return export_to_word(md_content, filename=f"conversation_{conv_id}.docx",
-                              title=title)
+                              title=title, drafts_dir=drafts_dir)
     elif fmt == "latex":
         return export_to_latex(md_content, filename=f"conversation_{conv_id}.tex",
-                               title=title)
+                               title=title, drafts_dir=drafts_dir)
     else:
-        return save_draft_markdown(md_content, filename=f"conversation_{conv_id}.md")
+        return save_draft_markdown(md_content, filename=f"conversation_{conv_id}.md",
+                                   drafts_dir=drafts_dir)
 
 
 # ══════════════════════════════════════════════════════════════════
 #  BIBLIOGRAPHY / REFERENCES GENERATION
 # ══════════════════════════════════════════════════════════════════
 
-def generate_bibliography_file(papers: list[dict], style: str = "apa") -> str:
+def format_citation(paper: dict, style: str = "apa", index: int = 1) -> str:
+    """Format one paper as a citation in APA, IEEE or Harvard style.
+
+    Only fields actually present on the paper are used.  Missing author,
+    year or venue are marked explicitly (e.g. ``[Year missing]``) — the
+    date the paper was added to memory is never passed off as its
+    publication year, and no details are invented.
+    """
+    title = (paper.get("title") or "").strip() or "[Title missing]"
+    authors = (paper.get("authors") or paper.get("author") or "").strip()
+    year = str(paper.get("year") or "").strip()
+    venue = (paper.get("venue") or paper.get("journal") or "").strip()
+    url = (paper.get("url") or paper.get("doi") or "").strip()
+    if url and not url.startswith(("http://", "https://")) and "/" in url:
+        url = f"https://doi.org/{url}" if url.startswith("10.") else url
+
+    if style == "ieee":
+        parts = [f"[{index}] {authors or '[Author missing]'}, \"{title},\""]
+        if venue:
+            parts.append(f"{venue},")
+        parts.append(f"{year or '[Year missing]'}.")
+        if url:
+            parts.append(f"[Online]. Available: {url}")
+        return " ".join(parts)
+    if style == "harvard":
+        text = f"{authors or '[Author missing]'} ({year or '[Year missing]'}) {title}."
+        if venue:
+            text += f" {venue}."
+        if url:
+            text += f" Available at: {url}."
+        return text
+    # APA (default)
+    text = f"{authors or '[Author missing]'} ({year or '[Year missing]'}). {title}."
+    if venue:
+        text += f" {venue}."
+    if url:
+        text += f" {url}"
+    return text
+
+
+def generate_bibliography_file(papers: list[dict], style: str = "apa",
+                               drafts_dir: str = "") -> str:
     """Generate a bibliography file from a list of paper dicts.
 
-    Each paper dict may have: title, summary, url, added.
-    Returns the file path.
+    Each paper dict may have: title, authors, year, venue, url.
+    Missing fields are marked, never invented.  Returns the file path.
     """
-    ensure_drafts_dir()
+    target_dir = ensure_drafts_dir(drafts_dir)
     lines = [f"# References ({style.upper()} Style)\n"]
-
     for i, paper in enumerate(papers, 1):
-        title = paper.get("title", "Untitled")
-        url = paper.get("url", "")
-        added = paper.get("added", "")
-        year = ""
-        if added:
-            try:
-                year = datetime.fromisoformat(added).strftime("%Y")
-            except Exception:
-                pass
-
-        if style == "ieee":
-            lines.append(f"[{i}] {title}. {year or '[Year]'}."
-                         f"{f' Available: {url}' if url else ''}\n")
-        elif style == "harvard":
-            lines.append(f"- {title} ({year or 'n.d.'})."
-                         f"{f' Available at: {url}' if url else ''}\n")
-        else:  # apa
-            lines.append(f"- {title}. ({year or 'n.d.'})."
-                         f"{f' Retrieved from {url}' if url else ''}\n")
-
+        lines.append(format_citation(paper, style, i) + "\n")
+    lines.append(
+        "_Fields marked [missing] were not recorded for that paper — "
+        "fill them in from the source before submitting._\n"
+    )
     content = "\n".join(lines)
-    filepath = os.path.join(DRAFTS_DIR, f"bibliography_{style}.md")
+    filepath = os.path.join(target_dir, f"bibliography_{style}.md")
     with open(filepath, "w", encoding="utf-8") as f:
         f.write(content)
     return filepath

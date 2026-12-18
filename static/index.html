@@ -463,7 +463,7 @@
       <div class="settings-field" id="apiKeyField">
         <label>API Key</label>
         <input type="password" id="settingsApiKey" placeholder="Paste your API key here...">
-        <div class="field-hint" id="apiKeyHint">Your key is stored per-user on the server. Never shared.</div>
+        <div class="field-hint" id="apiKeyHint">Your key is stored in this browser and in your per-user settings on the server (plain text). Prefer running locally, or use a limited-scope key, on shared/hosted deployments.</div>
       </div>
 
       <div class="settings-field">
@@ -487,6 +487,7 @@
 </div>
 
 <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"></script>
 <script>
 // ══════════════════════════════════════════
 //  USER SESSION (per-browser privacy)
@@ -525,6 +526,14 @@ function apiFetch(url, opts = {}) {
     opts.headers['X-User-ID'] = USER_ID;
   }
   return fetch(url, opts);
+}
+
+// Render Markdown with sanitisation — model/draft HTML must never run as-is.
+function renderMarkdown(text) {
+  try {
+    const html = marked.parse(text || '');
+    return window.DOMPurify ? DOMPurify.sanitize(html) : escHtml(text || '');
+  } catch { return escHtml(text || ''); }
 }
 
 const chatContainer = document.getElementById('chatContainer');
@@ -603,11 +612,11 @@ function renderConversationList(convs) {
       const isActive = c.id === currentConvId;
       const title = escHtml(c.title || 'New Chat');
       const count = c.message_count || 0;
-      html += `<div class="conv-item ${isActive ? 'active' : ''}" onclick="switchConversation('${c.id}')">
-        <span class="conv-title" title="${title}">${title}</span>
+      html += `<div class="conv-item ${isActive ? 'active' : ''}" onclick="switchConversation('${escJs(c.id)}')">
+        <span class="conv-title" title="${escAttr(c.title || 'New Chat')}">${title}</span>
         <div class="conv-actions">
-          <button class="conv-act-btn" onclick="event.stopPropagation();renameConversation('${c.id}')" title="Rename">✏️</button>
-          <button class="conv-act-btn del" onclick="event.stopPropagation();deleteConversation('${c.id}')" title="Delete">🗑</button>
+          <button class="conv-act-btn" onclick="event.stopPropagation();renameConversation('${escJs(c.id)}')" title="Rename">✏️</button>
+          <button class="conv-act-btn del" onclick="event.stopPropagation();deleteConversation('${escJs(c.id)}')" title="Delete">🗑</button>
         </div>
       </div>`;
     });
@@ -778,7 +787,7 @@ function renderMemoryPanel(data) {
   html += '<div class="mem-section"><div class="mem-section-title">Thesis Info</div>';
   fields.forEach(f => {
     const val = data[f.key] || '';
-    html += `<div class="mem-field"><label>${f.label}</label><input id="mem-${f.key}" value="${escHtml(val)}" placeholder="${f.placeholder}" onkeydown="if(event.key==='Enter')saveMemField('${f.key}')"><button class="mem-save-btn" onclick="saveMemField('${f.key}')">Save</button></div>`;
+    html += `<div class="mem-field"><label>${f.label}</label><input id="mem-${f.key}" value="${escAttr(val)}" placeholder="${f.placeholder}" onkeydown="if(event.key==='Enter')saveMemField('${f.key}')"><button class="mem-save-btn" onclick="saveMemField('${f.key}')">Save</button></div>`;
   });
   html += '</div>';
   lists.forEach(l => {
@@ -843,13 +852,22 @@ async function previewDraft(name) {
     const resp = await apiFetch(`/api/drafts/${encodeURIComponent(name)}/preview`);
     const data = await resp.json();
     document.getElementById('previewTitle').textContent = data.name;
-    try { document.getElementById('previewContent').innerHTML = marked.parse(data.content); }
-    catch { document.getElementById('previewContent').textContent = data.content; }
+    document.getElementById('previewContent').innerHTML = renderMarkdown(data.content || '');
     document.getElementById('previewModal').classList.add('show');
   } catch { showToast('Failed to load preview'); }
 }
 function closePreview() { document.getElementById('previewModal').classList.remove('show'); }
-function downloadDraft(name) { const a=document.createElement('a'); a.href=`/api/drafts/${encodeURIComponent(name)}`; a.download=name; a.click(); }
+async function downloadDraft(name) {
+  try {
+    const resp = await apiFetch(`/api/drafts/${encodeURIComponent(name)}`);
+    if (!resp.ok) { showToast('Download failed'); return; }
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = name; a.click();
+    URL.revokeObjectURL(url);
+  } catch { showToast('Download failed'); }
+}
 async function renameDraft(name) {
   const nn = prompt('New file name:', name); if (!nn || nn===name) return;
   try { const r=await apiFetch(`/api/drafts/${encodeURIComponent(name)}/rename`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:nn})}); if(r.ok){loadDraftsPanel();showToast('Renamed');}else{const d=await r.json();showToast(d.error||'Failed');}} catch{showToast('Failed');}
@@ -903,7 +921,7 @@ async function sendMessage(text) {
     if (data.error) appendMessage('error', data.error);
     else {
       appendMessage('ai', data.response);
-      if (text.startsWith('/write') && activePanel === 'drafts') loadDraftsPanel();
+      if (/^\/(write|outline|abstract|references|bibliography|timeline|schedule|viva|defense)\b/.test(text) && activePanel === 'drafts') loadDraftsPanel();
     }
     // Refresh sidebar to update title / message count
     loadConversations();
@@ -982,7 +1000,7 @@ function appendMessage(role, text) {
   if (role==='user') bubble.classList.add('user-bubble');
   if (role==='error') bubble.classList.add('error-bubble');
   if (role==='user') bubble.textContent = text;
-  else { try { bubble.innerHTML = marked.parse(text); } catch { bubble.textContent = text; } }
+  else { bubble.innerHTML = renderMarkdown(text); }
   content.appendChild(bubble);
 
   if (role==='ai' && text && text.length > 50) {
@@ -1016,7 +1034,8 @@ function appendThinking() {
 
 // ── Helpers ──
 function escHtml(s) { const d=document.createElement('div'); d.textContent=s; return d.innerHTML; }
-function escJs(s) { return s.replace(/\\/g,'\\\\').replace(/'/g,"\\'"); }
+function escJs(s) { return String(s).replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\n/g,' '); }
+function escAttr(s) { return escHtml(String(s == null ? '' : s)).replace(/"/g,'&quot;'); }
 document.getElementById('previewModal').addEventListener('click', function(e) { if(e.target===this) closePreview(); });
 
 // Close export dropdown when clicking elsewhere
@@ -1097,7 +1116,7 @@ function renderProgressPanel(mem, drafts) {
     ['Deadline', mem.deadline],
   ];
   infoFields.forEach(([label, val]) => {
-    html += `<div style="display:flex;gap:8px;margin-bottom:4px;font-size:.82rem"><span style="color:var(--text-dim);width:80px;flex-shrink:0">${label}</span><span style="color:var(--text)">${val || '<span style="color:var(--text-dim);font-style:italic">not set</span>'}</span></div>`;
+    html += `<div style="display:flex;gap:8px;margin-bottom:4px;font-size:.82rem"><span style="color:var(--text-dim);width:80px;flex-shrink:0">${label}</span><span style="color:var(--text)">${val ? escHtml(val) : '<span style="color:var(--text-dim);font-style:italic">not set</span>'}</span></div>`;
   });
 
   // Deadline countdown
@@ -1139,7 +1158,7 @@ function renderProgressPanel(mem, drafts) {
     progress.slice(-5).reverse().forEach(p => {
       let ds = '';
       try { ds = new Date(p.date).toLocaleDateString(); } catch {}
-      html += `<div style="font-size:.82rem;color:var(--text);margin-bottom:4px">${p.milestone || ''}${ds ? ` <span style="color:var(--text-dim);font-size:.72rem">(${ds})</span>` : ''}</div>`;
+      html += `<div style="font-size:.82rem;color:var(--text);margin-bottom:4px">${escHtml(p.milestone || '')}${ds ? ` <span style="color:var(--text-dim);font-size:.72rem">(${escHtml(ds)})</span>` : ''}</div>`;
     });
     html += '</div>';
   }
@@ -1167,6 +1186,11 @@ async function uploadMultiplePDFs(input) {
   const formData = new FormData();
   files.forEach(f => formData.append('files', f));
   formData.append('conversation_id', currentConvId);
+  const apiSettings = loadLocalApiSettings();
+  if (apiSettings.provider) formData.append('provider', apiSettings.provider);
+  if (apiSettings.api_key) formData.append('api_key', apiSettings.api_key);
+  if (apiSettings.base_url) formData.append('base_url', apiSettings.base_url);
+  if (apiSettings.model) formData.append('model', apiSettings.model);
 
   try {
     const resp = await apiFetch('/api/upload-pdfs', { method: 'POST', body: formData });
@@ -1253,6 +1277,7 @@ document.addEventListener('keydown', e => {
 // ════════════════════════════════════════════
 
 let _providerDefaults = {};
+let _loadedProvider = null;
 
 async function openSettings() {
   document.getElementById('settingsModal').classList.add('show');
@@ -1279,7 +1304,8 @@ async function openSettings() {
         : '****';
     }
 
-    document.getElementById('settingsProvider').value = effectiveSett.provider || 'github';
+    _loadedProvider = effectiveSett.provider || 'github';
+    document.getElementById('settingsProvider').value = _loadedProvider;
     document.getElementById('settingsApiKey').value = '';
     document.getElementById('settingsApiKey').placeholder = effectiveSett.api_key_set ? `Current: ${effectiveSett.api_key_masked} (leave blank to keep)` : 'Paste your API key here...';
     document.getElementById('settingsBaseUrl').value = effectiveSett.base_url || '';
@@ -1291,10 +1317,10 @@ async function openSettings() {
       status.textContent = `Your own API key is active (${effectiveSett.provider}). You have your own quota.`;
     } else {
       status.className = 'settings-status default';
-      status.textContent = 'Using server default key. Set your own key for independent quota.';
+      status.textContent = 'No key set yet. Add your own key (or choose Ollama, which needs none) to enable AI responses.';
     }
 
-    onProviderChange();
+    onProviderChange(true);
   } catch {
     document.getElementById('settingsStatus').textContent = 'Failed to load settings.';
   }
@@ -1305,8 +1331,18 @@ function closeSettings() {
 }
 document.getElementById('settingsModal').addEventListener('click', function(e) { if(e.target===this) closeSettings(); });
 
-function onProviderChange() {
+function onProviderChange(initial) {
   const provider = document.getElementById('settingsProvider').value;
+  // Switching provider must never carry the old provider's key over.
+  if (!initial && _loadedProvider && provider !== _loadedProvider) {
+    const keyInput = document.getElementById('settingsApiKey');
+    keyInput.value = '';
+    keyInput.placeholder = provider === 'ollama'
+      ? 'No key needed for Ollama'
+      : `Paste your ${provider} API key (the previous provider's key will not be reused)`;
+    document.getElementById('settingsBaseUrl').value = '';
+    document.getElementById('settingsModel').value = '';
+  }
   const defaults = _providerDefaults[provider] || {};
   const baseUrlInput = document.getElementById('settingsBaseUrl');
   const modelInput = document.getElementById('settingsModel');
@@ -1323,7 +1359,7 @@ function onProviderChange() {
     apiKeyHint.textContent = 'Ollama runs locally — no API key needed.';
   } else {
     apiKeyField.style.display = '';
-    apiKeyHint.textContent = 'Your key is stored per-user on the server. Never shared.';
+    apiKeyHint.textContent = 'Your key is stored in this browser and in your per-user settings on the server (plain text). Prefer running locally, or use a limited-scope key, on shared/hosted deployments.';
   }
 }
 
@@ -1333,17 +1369,13 @@ async function saveSettings() {
   const baseUrl = document.getElementById('settingsBaseUrl').value.trim();
   const model = document.getElementById('settingsModel').value.trim();
 
+  const providerChanged = _loadedProvider && provider !== _loadedProvider;
   const body = { provider };
   if (apiKey) body.api_key = apiKey;
-  else {
-    // Keep existing key if user didn't type a new one
-    // We send an empty string only if they explicitly want to clear it
-  }
+  else if (providerChanged || provider === 'ollama') body.api_key = ''; // clear, never reuse
+  // Same provider + blank field = keep the stored key (field omitted).
   if (baseUrl) body.base_url = baseUrl;
   if (model) body.model = model;
-
-  // If user entered a new key, always send it
-  if (apiKey) body.api_key = apiKey;
 
   try {
     const resp = await apiFetch('/api/settings', {
@@ -1356,12 +1388,13 @@ async function saveSettings() {
       const existing = loadLocalApiSettings();
       const defaults = _providerDefaults[provider] || {};
       const nextLocal = {
-        ...existing,
         provider,
         base_url: baseUrl || defaults.base_url || '',
         model: model || defaults.model || '',
       };
       if (apiKey) nextLocal.api_key = apiKey;
+      else if (!providerChanged && provider !== 'ollama' && existing.api_key) nextLocal.api_key = existing.api_key;
+      _loadedProvider = provider;
       saveLocalApiSettings(nextLocal);
       showToast(data.message || 'Settings saved');
       closeSettings();
@@ -1374,7 +1407,7 @@ async function saveSettings() {
 }
 
 async function clearSettings() {
-  if (!confirm('Reset to server default API key?')) return;
+  if (!confirm('Clear your saved API key settings?')) return;
   try {
     const resp = await apiFetch('/api/settings', { method: 'DELETE' });
     const data = await resp.json();

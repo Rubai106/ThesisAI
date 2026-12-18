@@ -77,11 +77,17 @@ class MemoryManager:
 
     # ── list operations ──────────────────────────────────────────
 
-    def add_paper(self, title: str, summary: str = "", url: str = "") -> None:
+    def add_paper(self, title: str, summary: str = "", url: str = "",
+                  authors: str = "", year: str = "", venue: str = "") -> None:
         paper = {
             "title": title,
             "summary": summary,
             "url": url,
+            # Bibliographic fields are stored only when actually known;
+            # citation formatting marks them missing rather than inventing.
+            "authors": authors,
+            "year": year,
+            "venue": venue,
             "added": datetime.now().isoformat(),
         }
         if not any(p["title"] == title for p in self.data["discussed_papers"]):

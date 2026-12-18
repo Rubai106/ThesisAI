@@ -25,6 +25,9 @@ Thumbs.db
 # Drafts output
 drafts/
 
+# Per-user data (conversations, memory, settings incl. API keys, uploads)
+user_data/
+
 # Conversations (private data)
 conversations/
 

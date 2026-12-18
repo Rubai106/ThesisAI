@@ -10,7 +10,8 @@ import uuid
 from datetime import datetime
 from flask import Flask, request, jsonify, send_from_directory, send_file
 import config
-from agent.thesis_ai import ThesisAI
+from agent.thesis_ai import ThesisAI, NO_KEY_MESSAGE
+from agent.progress import build_progress_dashboard
 from agent.export import (
     extract_pdf_text,
     save_draft_markdown,
@@ -29,6 +30,8 @@ app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50MB upload limit
 # Per-user agent instances and last responses
 _agents: dict[str, ThesisAI] = {}
 _last_responses: dict[str, str] = {}
+# Which stored conversation each agent's in-memory context was seeded from
+_agent_conv_ids: dict[str, str] = {}
 
 # ── User ID helper ───────────────────────────────────────────────
 
@@ -40,6 +43,23 @@ def _get_user_id() -> str:
     # Sanitise: allow only alphanumeric and hyphens
     uid = _re.sub(r"[^a-zA-Z0-9\-]", "", uid)[:64]
     return uid or "default"
+
+
+def _safe_join(base: str, name: str) -> str | None:
+    """Join ``name`` onto ``base`` as a bare filename; None if it escapes."""
+    bare = os.path.basename(str(name).replace("\\", "/")).strip()
+    if not bare or bare in (".", ".."):
+        return None
+    path = os.path.realpath(os.path.join(base, bare))
+    if os.path.dirname(path) != os.path.realpath(base):
+        return None
+    return path
+
+
+def _safe_conv_id(conv_id: str) -> str | None:
+    """Conversation IDs are server-generated hex; reject anything else."""
+    cid = str(conv_id or "").strip()
+    return cid if _re.fullmatch(r"[A-Za-z0-9\-]{1,64}", cid) else None
 
 # ── Conversations Persistence ────────────────────────────────────
 
@@ -79,8 +99,9 @@ def _user_memory_file(user_id: str) -> str:
 
 
 def _conv_path(user_id: str, conv_id: str) -> str:
-    """Return the file path for a conversation."""
-    return os.path.join(_user_conversations_dir(user_id), f"{conv_id}.json")
+    """Return the file path for a conversation (ID sanitised, no traversal)."""
+    safe = _safe_conv_id(conv_id) or "invalid"
+    return os.path.join(_user_conversations_dir(user_id), f"{safe}.json")
 
 
 def _load_conversation(user_id: str, conv_id: str) -> dict | None:
@@ -217,6 +238,10 @@ def get_agent(
     effective_base_url = base_url if base_url is not None else stored_base_url
     effective_model = model if model is not None else stored_model
 
+    # A stored/passed key wins; otherwise the server's own token (if the
+    # operator configured one) is the default.  With neither, the agent is
+    # keyless: non-AI features work and chat returns an honest message.
+    # A local endpoint (Ollama) needs no key at all.
     if user_id not in _agents:
         mem_file = _user_memory_file(user_id)
         _agents[user_id] = ThesisAI(
@@ -226,17 +251,23 @@ def get_agent(
             model=effective_model,
         )
     else:
-        # If settings changed, update the existing agent's client
         agent = _agents[user_id]
-        current_key = getattr(agent, "_api_key", None)
-        current_url = getattr(agent, "_base_url", None)
-        current_model = getattr(agent, "model", None)
-        new_key = effective_api_key or config.GITHUB_TOKEN
+        new_key = effective_api_key or config.GITHUB_TOKEN or None
         new_url = effective_base_url or config.GITHUB_BASE_URL
         new_model = effective_model or config.GITHUB_MODEL
-        if current_key != new_key or current_url != new_url or current_model != new_model:
+        if (agent._api_key != new_key or agent._base_url != new_url
+                or agent.model != new_model):
             agent.update_client(new_key, new_url, new_model)
     return _agents[user_id]
+
+
+def _ensure_agent_context(uid: str, ai: ThesisAI, conv_id: str) -> None:
+    """Re-seed the agent from the stored conversation when switching chats."""
+    if not conv_id or _agent_conv_ids.get(uid) == conv_id:
+        return
+    conv = _load_conversation(uid, conv_id)
+    ai.seed_conversation(conv.get("messages", []) if conv else [])
+    _agent_conv_ids[uid] = conv_id
 
 
 # ── Routes ───────────────────────────────────────────────────────
@@ -244,6 +275,16 @@ def get_agent(
 @app.route("/")
 def index():
     return send_from_directory(_STATIC_DIR, "index.html")
+
+
+@app.route("/api/health", methods=["GET"])
+def health():
+    """Liveness check.  Reports only whether a server key exists, never it."""
+    return jsonify({
+        "status": "ok",
+        "service": "thesisai",
+        "server_key_configured": bool(config.GITHUB_TOKEN),
+    })
 
 
 # ── API Key Settings ─────────────────────────────────────────────
@@ -273,10 +314,17 @@ def save_settings():
     base_url = data.get("base_url", "").strip()
     model = data.get("model", "").strip()
 
-    # Preserve existing key if user didn't send a new one
+    # Preserve the existing key only for the same provider.  Switching
+    # provider without typing a new key must NOT reuse the old provider's
+    # key against the new endpoint.  Ollama never stores a key.
     existing = _load_user_settings(uid)
-    if not api_key and "api_key" not in data:
-        api_key = existing.get("api_key", "")
+    if provider == "ollama":
+        api_key = ""
+    elif not api_key and "api_key" not in data:
+        if existing.get("provider", "github") == provider:
+            api_key = existing.get("api_key", "")
+        else:
+            api_key = ""
 
     # Apply provider defaults if base_url / model not explicitly set
     defaults = _PROVIDER_DEFAULTS.get(provider, {})
@@ -297,17 +345,29 @@ def save_settings():
     if uid in _agents:
         del _agents[uid]
 
-    return jsonify({"status": "ok", "message": "Settings saved. Your personal API key is now active."})
+    if provider == "ollama":
+        message = "Settings saved. Ollama needs no API key."
+    elif api_key:
+        message = "Settings saved. Your personal API key is now active."
+    else:
+        message = ("Settings saved, but no API key is set for this provider — "
+                   "add one to enable AI responses.")
+    return jsonify({"status": "ok", "message": message, "api_key_set": bool(api_key)})
 
 
 @app.route("/api/settings", methods=["DELETE"])
 def clear_settings():
-    """Remove per-user API key — revert to server default."""
+    """Remove per-user API key settings."""
     uid = _get_user_id()
     _save_user_settings(uid, {})
     if uid in _agents:
         del _agents[uid]
-    return jsonify({"status": "ok", "message": "Settings cleared. Using server default API key."})
+    _agent_conv_ids.pop(uid, None)
+    message = ("Settings cleared. Using the server default API key."
+               if config.GITHUB_TOKEN else
+               "Settings cleared. No server key is configured, so AI "
+               "responses need your own key (Settings) or local Ollama.")
+    return jsonify({"status": "ok", "message": message})
 
 
 @app.route("/api/settings/providers", methods=["GET"])
@@ -332,14 +392,15 @@ def chat():
     conv_id = data.get("conversation_id", "").strip()
     if not user_message:
         return jsonify({"error": "Empty message"}), 400
-    if not conv_id:
-        return jsonify({"error": "No conversation_id"}), 400
+    if not conv_id or _safe_conv_id(conv_id) is None:
+        return jsonify({"error": "No valid conversation_id"}), 400
 
     api_key = data.get("api_key", "").strip() or None
     base_url = data.get("base_url", "").strip() or None
     model = data.get("model", "").strip() or None
 
     ai = get_agent(uid, api_key=api_key, base_url=base_url, model=model)
+    _ensure_agent_context(uid, ai, conv_id)
 
     # Handle slash commands server-side
     if user_message.startswith("/"):
@@ -369,7 +430,8 @@ def chat():
                 f"\"{arg}\" for the thesis topic: \"{topic}\". "
                 f"Write in academic style with proper structure, subsections, "
                 f"placeholder citations like [AuthorYear], and logical flow. "
-                f"Aim for roughly 1500-2000 words. Make it publication-ready."
+                f"Aim for roughly 1500-2000 words. This is a first draft for "
+                f"the student to verify and rewrite, not a finished chapter."
             )
         elif keyword == "/abstract":
             ai_prompt = (
@@ -385,13 +447,16 @@ def chat():
             style = arg.strip().lower() if arg else "apa"
             if style not in ("apa", "ieee", "harvard"):
                 style = "apa"
-            papers_info = "; ".join(p.get("title", "") for p in papers[-20:])
+            papers_info = "; ".join(
+                " | ".join(str(p.get(k, "")) for k in ("authors", "year", "title", "venue", "url") if p.get(k))
+                for p in papers[-20:]
+            )
             ai_prompt = (
-                f"Generate a formatted bibliography/references section in "
-                f"{style.upper()} citation style for these papers: {papers_info}. "
-                f"If exact details are unknown, provide the best approximation "
-                f"with placeholder fields marked as [?]. Format each reference "
-                f"properly according to {style.upper()} guidelines."
+                f"Format a bibliography/references section in {style.upper()} "
+                f"citation style from exactly this recorded data: {papers_info}. "
+                f"Use only the fields given. Where author, year or venue is "
+                f"absent, write [Author missing], [Year missing] or omit the "
+                f"venue — never invent or approximate bibliographic details."
             )
         elif keyword in ("/timeline", "/schedule"):
             ai_prompt = (
@@ -407,7 +472,8 @@ def chat():
             ai_prompt = (
                 f"Paraphrase the following text in academic style. "
                 f"Preserve the meaning but restructure sentences, change "
-                f"vocabulary, and ensure it's plagiarism-safe. Provide the "
+                f"vocabulary. Do not claim the result is guaranteed "
+                f"plagiarism-free. Provide the "
                 f"paraphrased version followed by a brief note on what was "
                 f"changed:\\n\\n{arg}"
             )
@@ -431,10 +497,18 @@ def chat():
             _last_responses[uid] = response
             _append_chat(uid, conv_id, user_message, response)
 
-            # Auto-save chapter drafts and other generated content
-            if keyword == "/write" and response:
+            # Auto-save generated content (only real AI output, not the
+            # no-key fallback message)
+            if not ai.has_api_key:
+                pass
+            elif keyword == "/outline" and response:
                 try:
-                    safe_name = arg.replace(" ", "_").lower()
+                    save_draft_markdown(response, "outline.md", drafts_dir=drafts_dir)
+                except Exception:
+                    pass
+            elif keyword == "/write" and response:
+                try:
+                    safe_name = _re.sub(r"[^A-Za-z0-9_\-]", "_", arg.replace(" ", "_").lower()) or "chapter"
                     save_draft_markdown(response, f"{safe_name}.md", drafts_dir=drafts_dir)
                 except Exception:
                     pass
@@ -499,14 +573,16 @@ def upload_pdf():
     model = request.form.get("model", "").strip() or None
 
     ai = get_agent(uid, api_key=api_key, base_url=base_url, model=model)
+    if conv_id and _safe_conv_id(conv_id):
+        _ensure_agent_context(uid, ai, conv_id)
 
-    # Save temporarily
     upload_dir = os.path.join(_BASE_DATA_DIR, "user_data", uid, "uploads")
     try:
         os.makedirs(upload_dir, exist_ok=True)
     except OSError:
         pass
-    filepath = os.path.join(upload_dir, file.filename)
+    safe_name = os.path.basename(file.filename.replace("\\", "/"))
+    filepath = os.path.join(upload_dir, f"{uuid.uuid4().hex[:8]}_{safe_name}")
     file.save(filepath)
 
     try:
@@ -528,10 +604,18 @@ def upload_pdf():
             f"6. **Relevance** — how it might relate to my thesis\n"
             f"7. **Brief Summary** (3-4 sentences)"
         )
-        response = ai.chat(prompt)
+        if ai.has_api_key:
+            response = ai.chat(prompt)
+        else:
+            response = (
+                f"Extracted {len(text)} characters from **{safe_name}**, but "
+                f"analysis needs an AI key.\n\n{NO_KEY_MESSAGE}\n\n"
+                f"---\n\n**Extracted text (first part, unanalysed):**\n\n"
+                f"{text[:4000]}"
+            )
         _last_responses[uid] = response
-        if conv_id:
-            _append_chat(uid, conv_id, f"\ud83d\udcc4 Uploaded: {file.filename}", response)
+        if conv_id and _safe_conv_id(conv_id):
+            _append_chat(uid, conv_id, f"\ud83d\udcc4 Uploaded: {safe_name}", response)
         return jsonify({"response": response})
     except Exception as exc:
         return jsonify({"error": f"Failed to process PDF: {exc}"}), 500
@@ -556,7 +640,7 @@ def export_word():
         return jsonify({"error": "No content to export"}), 400
 
     try:
-        filepath = export_to_word(content, title=title)
+        filepath = export_to_word(content, title=title, drafts_dir=_user_drafts_dir(uid))
         return send_file(filepath, as_attachment=True,
                          download_name=os.path.basename(filepath))
     except Exception as exc:
@@ -575,7 +659,7 @@ def export_latex():
         return jsonify({"error": "No content to export"}), 400
 
     try:
-        filepath = export_to_latex(content, title=title, author=author)
+        filepath = export_to_latex(content, title=title, author=author, drafts_dir=_user_drafts_dir(uid))
         return send_file(filepath, as_attachment=True,
                          download_name=os.path.basename(filepath))
     except Exception as exc:
@@ -621,10 +705,13 @@ def list_drafts():
 
 @app.route("/api/drafts/<filename>", methods=["GET"])
 def download_draft(filename):
-    """Download a saved draft."""
+    """Download a saved draft (bare filenames only, no traversal)."""
     uid = _get_user_id()
     drafts_dir = _user_drafts_dir(uid)
-    return send_from_directory(drafts_dir, filename, as_attachment=True)
+    path = _safe_join(drafts_dir, filename)
+    if path is None or not os.path.isfile(path):
+        return jsonify({"error": "File not found"}), 404
+    return send_file(path, as_attachment=True, download_name=os.path.basename(path))
 
 
 @app.route("/api/drafts/<filename>/preview", methods=["GET"])
@@ -632,13 +719,13 @@ def preview_draft(filename):
     """Return the text content of a draft for in-browser preview."""
     uid = _get_user_id()
     drafts_dir = _user_drafts_dir(uid)
-    filepath = os.path.join(drafts_dir, filename)
-    if not os.path.isfile(filepath):
+    filepath = _safe_join(drafts_dir, filename)
+    if filepath is None or not os.path.isfile(filepath):
         return jsonify({"error": "File not found"}), 404
     try:
         with open(filepath, "r", encoding="utf-8") as f:
             content = f.read()
-        return jsonify({"name": filename, "content": content})
+        return jsonify({"name": os.path.basename(filepath), "content": content})
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500
 
@@ -648,8 +735,8 @@ def delete_draft(filename):
     """Delete a saved draft."""
     uid = _get_user_id()
     drafts_dir = _user_drafts_dir(uid)
-    filepath = os.path.join(drafts_dir, filename)
-    if not os.path.isfile(filepath):
+    filepath = _safe_join(drafts_dir, filename)
+    if filepath is None or not os.path.isfile(filepath):
         return jsonify({"error": "File not found"}), 404
     try:
         os.remove(filepath)
@@ -667,9 +754,12 @@ def rename_draft(filename):
     new_name = data.get("name", "").strip()
     if not new_name:
         return jsonify({"error": "New name required"}), 400
-    old_path = os.path.join(drafts_dir, filename)
-    new_path = os.path.join(drafts_dir, new_name)
-    if not os.path.isfile(old_path):
+    old_path = _safe_join(drafts_dir, filename)
+    new_path = _safe_join(drafts_dir, new_name)
+    if new_path is None:
+        return jsonify({"error": "Invalid new name"}), 400
+    new_name = os.path.basename(new_path)
+    if old_path is None or not os.path.isfile(old_path):
         return jsonify({"error": "File not found"}), 404
     if os.path.exists(new_path):
         return jsonify({"error": "A file with that name already exists"}), 409
@@ -772,6 +862,7 @@ def reset():
     uid = _get_user_id()
     ai = get_agent(uid)
     ai.reset()
+    _agent_conv_ids.pop(uid, None)
     return jsonify({"status": "ok", "message": "Conversation cleared. Memory retained."})
 
 
@@ -798,6 +889,8 @@ def create_conv():
 def get_conv(conv_id):
     """Return full conversation with messages."""
     uid = _get_user_id()
+    if _safe_conv_id(conv_id) is None:
+        return jsonify({"error": "Not found"}), 404
     conv = _load_conversation(uid, conv_id)
     if conv is None:
         return jsonify({"error": "Not found"}), 404
@@ -808,6 +901,8 @@ def get_conv(conv_id):
 def delete_conv(conv_id):
     """Delete a conversation."""
     uid = _get_user_id()
+    if _safe_conv_id(conv_id) is None:
+        return jsonify({"error": "Not found"}), 404
     path = _conv_path(uid, conv_id)
     if not os.path.exists(path):
         return jsonify({"error": "Not found"}), 404
@@ -822,6 +917,8 @@ def delete_conv(conv_id):
 def rename_conv(conv_id):
     """Rename a conversation."""
     uid = _get_user_id()
+    if _safe_conv_id(conv_id) is None:
+        return jsonify({"error": "Not found"}), 404
     data = request.get_json(force=True)
     new_title = data.get("title", "").strip()
     if not new_title:
@@ -861,6 +958,9 @@ def _handle_command(cmd: str, ai: ThesisAI, user_id: str = "") -> str:
             "- `/paraphrase` — Paraphrase your last message or pasted text\n"
             "- `/viva` — Generate viva/defense practice questions\n"
             "- `/progress` — View your research progress dashboard\n"
+            "- `/deadline <date>` — Set submission deadline (e.g. 2027-06-30)\n"
+            "- `/supervisor <name>` — Set supervisor\n"
+            "- `/university <name>` — Set university\n"
             "- `/memory` — View stored context\n"
             "- `/reset` — Clear conversation (memory persists)\n"
             "- `/help` — Show this help\n\n"
@@ -869,7 +969,7 @@ def _handle_command(cmd: str, ai: ThesisAI, user_id: str = "") -> str:
             "- **Multi-PDF** — Upload several PDFs at once for batch analysis\n"
             "- **Export** — Click ⬇ on any AI response to download as Word, LaTeX, or Markdown\n"
             "- **Export Conversation** — Download the full conversation as a document\n"
-            "- **Drafts auto-save** — Chapter drafts from `/write` are saved to the `drafts/` folder"
+            "- **Drafts auto-save** — `/outline`, `/write`, `/abstract`, `/references`, `/timeline` and `/viva` output is saved to your drafts"
         )
     if keyword == "/memory":
         return f"**Memory:**\n\n{ai.memory.render_context()}"
@@ -977,119 +1077,8 @@ def _handle_command(cmd: str, ai: ThesisAI, user_id: str = "") -> str:
 
 
 def _build_progress_dashboard(ai: ThesisAI, user_id: str) -> str:
-    """Build a text-based progress dashboard from memory and drafts."""
-    mem = ai.memory.data
-    lines = ["## Research Progress Dashboard\n"]
-
-    # Thesis info
-    lines.append("### Thesis Overview")
-    topic = mem.get("thesis_topic") or "_Not set_"
-    area = mem.get("research_area") or "_Not set_"
-    method = mem.get("methodology") or "_Not set_"
-    supervisor = mem.get("supervisor") or "_Not set_"
-    university = mem.get("university") or "_Not set_"
-    deadline = mem.get("deadline") or "_Not set_"
-    lines.append(f"- **Topic:** {topic}")
-    lines.append(f"- **Area:** {area}")
-    lines.append(f"- **Methodology:** {method}")
-    lines.append(f"- **Supervisor:** {supervisor}")
-    lines.append(f"- **University:** {university}")
-    lines.append(f"- **Deadline:** {deadline}")
-
-    # Deadline countdown
-    if mem.get("deadline"):
-        from dateutil import parser as dateparser
-        try:
-            dl = dateparser.parse(mem["deadline"])
-            if dl:
-                days_left = (dl - datetime.now()).days
-                if days_left > 0:
-                    lines.append(f"- **Days remaining:** {days_left}")
-                elif days_left == 0:
-                    lines.append("- **Deadline is TODAY!**")
-                else:
-                    lines.append(f"- **Overdue by:** {abs(days_left)} days")
-        except Exception:
-            pass
-
-    # Papers
-    papers = mem.get("discussed_papers", [])
-    lines.append(f"\n### Papers Reviewed ({len(papers)})")
-    if papers:
-        for p in papers[-10:]:
-            lines.append(f"- {p.get('title', 'Untitled')}")
-    else:
-        lines.append("_No papers reviewed yet._")
-
-    # Drafts
-    drafts_dir = _user_drafts_dir(user_id)
-    os.makedirs(drafts_dir, exist_ok=True)
-    draft_files = []
-    try:
-        draft_files = [f for f in os.listdir(drafts_dir) if os.path.isfile(os.path.join(drafts_dir, f))]
-    except Exception:
-        pass
-    lines.append(f"\n### Drafts Written ({len(draft_files)})")
-    if draft_files:
-        for df in sorted(draft_files):
-            size_kb = os.path.getsize(os.path.join(drafts_dir, df)) / 1024
-            lines.append(f"- {df} ({size_kb:.1f} KB)")
-    else:
-        lines.append("_No drafts yet. Use `/write <chapter>` to start._")
-
-    # Decisions
-    decisions = mem.get("key_decisions", [])
-    lines.append(f"\n### Key Decisions ({len(decisions)})")
-    if decisions:
-        for d in decisions[-5:]:
-            lines.append(f"- {d.get('decision', '')}")
-    else:
-        lines.append("_No decisions recorded._")
-
-    # Progress log
-    progress = mem.get("progress_log", [])
-    lines.append(f"\n### Progress Log ({len(progress)})")
-    if progress:
-        for p in progress[-5:]:
-            date_str = p.get("date", "")
-            if date_str:
-                try:
-                    date_str = datetime.fromisoformat(date_str).strftime("%b %d")
-                except Exception:
-                    pass
-            lines.append(f"- [{date_str}] {p.get('milestone', '')}")
-    else:
-        lines.append("_No milestones logged yet._")
-
-    # Notes
-    notes = mem.get("custom_notes", [])
-    lines.append(f"\n### Notes ({len(notes)})")
-    if notes:
-        for n in notes[-5:]:
-            lines.append(f"- {n.get('note', '')}")
-    else:
-        lines.append("_No notes._")
-
-    # Completeness checklist
-    lines.append("\n### Checklist")
-    checks = [
-        ("Topic defined", bool(mem.get("thesis_topic"))),
-        ("Research area set", bool(mem.get("research_area"))),
-        ("Methodology chosen", bool(mem.get("methodology"))),
-        ("Deadline set", bool(mem.get("deadline"))),
-        ("Papers reviewed (3+)", len(papers) >= 3),
-        ("Outline created", any("outline" in f.lower() for f in draft_files)),
-        ("Introduction drafted", any("intro" in f.lower() for f in draft_files)),
-        ("Literature review drafted", any("literature" in f.lower() or "lit_review" in f.lower() for f in draft_files)),
-        ("Methodology drafted", any("method" in f.lower() for f in draft_files)),
-        ("Abstract written", any("abstract" in f.lower() for f in draft_files)),
-        ("References generated", any("reference" in f.lower() or "biblio" in f.lower() for f in draft_files)),
-    ]
-    for label, done in checks:
-        mark = "[x]" if done else "[ ]"
-        lines.append(f"- {mark} {label}")
-
-    return "\n".join(lines)
+    """Progress dashboard (shared with the CLI; stdlib deadline parsing)."""
+    return build_progress_dashboard(ai.memory.data, _user_drafts_dir(user_id))
 
 
 # ── Conversation Export ──────────────────────────────────────────
@@ -1098,6 +1087,8 @@ def _build_progress_dashboard(ai: ThesisAI, user_id: str) -> str:
 def export_conversation_route(conv_id, fmt):
     """Export a full conversation as Word, Markdown, or LaTeX."""
     uid = _get_user_id()
+    if _safe_conv_id(conv_id) is None:
+        return jsonify({"error": "Conversation not found"}), 404
     conv = _load_conversation(uid, conv_id)
     if conv is None:
         return jsonify({"error": "Conversation not found"}), 404
@@ -1106,7 +1097,7 @@ def export_conversation_route(conv_id, fmt):
         return jsonify({"error": "Format must be word, markdown, or latex"}), 400
 
     try:
-        filepath = export_conversation(conv, fmt)
+        filepath = export_conversation(conv, fmt, drafts_dir=_user_drafts_dir(uid))
         ext = {"word": "docx", "markdown": "md", "latex": "tex"}[fmt]
         return send_file(filepath, as_attachment=True,
                          download_name=f"conversation_{conv_id}.{ext}")
@@ -1126,7 +1117,12 @@ def upload_multiple_pdfs():
     if not files:
         return jsonify({"error": "No files uploaded"}), 400
 
-    ai = get_agent(uid)
+    api_key = request.form.get("api_key", "").strip() or None
+    base_url = request.form.get("base_url", "").strip() or None
+    model = request.form.get("model", "").strip() or None
+    ai = get_agent(uid, api_key=api_key, base_url=base_url, model=model)
+    if conv_id and _safe_conv_id(conv_id):
+        _ensure_agent_context(uid, ai, conv_id)
     upload_dir = os.path.join(_BASE_DATA_DIR, "user_data", uid, "uploads")
     os.makedirs(upload_dir, exist_ok=True)
 
@@ -1136,7 +1132,8 @@ def upload_multiple_pdfs():
             results.append({"file": file.filename or "unknown", "error": "Not a PDF file"})
             continue
 
-        filepath = os.path.join(upload_dir, file.filename)
+        safe_name = os.path.basename(file.filename.replace("\\", "/"))
+        filepath = os.path.join(upload_dir, f"{uuid.uuid4().hex[:8]}_{safe_name}")
         file.save(filepath)
 
         try:
@@ -1156,8 +1153,14 @@ def upload_multiple_pdfs():
                 f"5. **Relevance** — how it relates to my thesis\n"
                 f"6. **One-paragraph summary**"
             )
-            response = ai.chat(prompt)
-            results.append({"file": file.filename, "analysis": response})
+            if ai.has_api_key:
+                response = ai.chat(prompt)
+            else:
+                response = (
+                    f"Extracted {len(text)} characters (unanalysed — no AI "
+                    f"key configured).\n\n{text[:2000]}"
+                )
+            results.append({"file": safe_name, "analysis": response})
         except Exception as exc:
             results.append({"file": file.filename, "error": str(exc)})
         finally:
@@ -1175,9 +1178,13 @@ def upload_multiple_pdfs():
             combined.append(f"## {r['file']}\n\n**Error:** {r['error']}")
 
     full_response = "\n\n---\n\n".join(combined)
+    if not ai.has_api_key:
+        full_response = NO_KEY_MESSAGE + "\n\n---\n\n" + full_response
     _last_responses[uid] = full_response
-    if conv_id:
-        file_names = ", ".join(f.filename for f in files if f.filename)
+    if conv_id and _safe_conv_id(conv_id):
+        file_names = ", ".join(
+            os.path.basename(f.filename.replace("\\", "/")) for f in files if f.filename
+        )
         _append_chat(uid, conv_id, f"Uploaded {len(files)} PDFs: {file_names}", full_response)
 
     return jsonify({"response": full_response, "count": len(results)})
@@ -1197,7 +1204,7 @@ def get_bibliography(style):
         return jsonify({"error": "Style must be apa, ieee, or harvard"}), 400
 
     try:
-        filepath = generate_bibliography_file(papers, style)
+        filepath = generate_bibliography_file(papers, style, drafts_dir=_user_drafts_dir(uid))
         return send_file(filepath, as_attachment=True,
                          download_name=f"bibliography_{style}.md")
     except Exception as exc:

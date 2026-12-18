@@ -4,5 +4,7 @@ python-dotenv==1.2.1
 requests==2.32.5
 beautifulsoup4==4.14.3
 rich==14.3.3
-pymupdf==2.2
+# PyMuPDF 2.x pulls onnxruntime/numpy etc. (too large for serverless);
+# 1.28.x provides the same fitz/pymupdf text extraction.
+pymupdf==1.28.2
 python-docx==1.2.0

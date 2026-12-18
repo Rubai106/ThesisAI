@@ -5,10 +5,12 @@ local execution handler.  Tools cover web search, paper analysis,
 experiment design, code generation, writing improvement, and viva prep.
 """
 
+import ipaddress
 import json
 import re
-import textwrap
+import socket
 from typing import Any
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -23,9 +25,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "web_search",
             "description": (
-                "Search the web for academic papers, datasets, documentation, "
-                "or technical information. Prefer arXiv, Google Scholar, IEEE, ACM. "
-                "Returns a list of results with titles, snippets, and URLs."
+                "Search the web (via DuckDuckGo HTML results — not a direct "
+                "arXiv/Google Scholar/IEEE/ACM API) for academic papers, "
+                "datasets, documentation, or technical information. "
+                "Returns a list of results with titles, snippets, and URLs. "
+                "Verify every result before citing it."
             ),
             "parameters": {
                 "type": "object",
@@ -262,8 +266,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "paraphrase_text",
             "description": (
-                "Paraphrase the given text to avoid plagiarism while preserving meaning. "
-                "Produces academic-quality rewritten text with a plagiarism-safe structure."
+                "Paraphrase the given text in academic style while preserving "
+                "meaning. The result is a rewriting aid, not a guarantee of "
+                "plagiarism-free text — the source must still be cited."
             ),
             "parameters": {
                 "type": "object",
@@ -498,12 +503,55 @@ def _web_search(query: str, num_results: int = 5) -> str:
         return json.dumps({"error": f"Search failed: {exc}"})
 
 
-def _fetch_page(url: str) -> str:
-    """Fetch and extract main text from a URL."""
+def _url_is_public(url: str) -> tuple[bool, str]:
+    """SSRF guard: only http(s) URLs resolving to public IPs may be fetched."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return False, "only http/https URLs can be fetched"
+    host = (parsed.hostname or "").lower()
+    if not host or host in ("localhost",) or host.endswith((".local", ".internal")):
+        return False, "local/internal hosts cannot be fetched"
     try:
-        resp = requests.get(url, headers=_HEADERS, timeout=20)
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False, "host could not be resolved"
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+            return False, "URL resolves to a non-public address"
+    return True, ""
+
+
+def _fetch_page(url: str) -> str:
+    """Fetch and extract main text from a public URL (SSRF-guarded)."""
+    try:
+        current = url
+        resp = None
+        for _ in range(4):  # follow redirects manually, re-validating each hop
+            ok, reason = _url_is_public(current)
+            if not ok:
+                return json.dumps({"error": f"Fetch blocked: {reason}."})
+            resp = requests.get(current, headers=_HEADERS, timeout=20,
+                                allow_redirects=False, stream=True)
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("Location", "")
+                resp.close()
+                if not location:
+                    break
+                current = urljoin(current, location)
+                continue
+            break
+        if resp is None:
+            return json.dumps({"error": "Fetch failed: no response."})
         resp.raise_for_status()
-        soup = BeautifulSoup(resp.text, "html.parser")
+        ctype = resp.headers.get("Content-Type", "")
+        if ctype and not any(t in ctype for t in ("text/html", "text/plain", "application/xhtml")):
+            resp.close()
+            return json.dumps({"error": f"Fetch blocked: unsupported content type {ctype}."})
+        raw = resp.raw.read(2 * 1024 * 1024, decode_content=True) or b""
+        resp.close()
+        soup = BeautifulSoup(raw, "html.parser")
 
         # Remove scripts, styles, navs
         for tag in soup(["script", "style", "nav", "footer", "header"]):
@@ -515,7 +563,7 @@ def _fetch_page(url: str) -> str:
         # Truncate to ~8000 chars to stay within context
         if len(text) > 8000:
             text = text[:8000] + "\n\n[...truncated]"
-        return json.dumps({"url": url, "content": text}, ensure_ascii=False)
+        return json.dumps({"url": current, "content": text}, ensure_ascii=False)
     except Exception as exc:
         return json.dumps({"error": f"Fetch failed: {exc}"})
 
@@ -529,15 +577,16 @@ def _compare_papers(papers: list[dict]) -> str:
     header = "| " + " | ".join(cols) + " |"
     sep = "| " + " | ".join(["---"] * len(cols)) + " |"
     rows = [header, sep]
+    def cell(value) -> str:
+        text = str(value or "").strip()
+        if not text:
+            return "[not provided]"
+        return text.replace("|", "\\|").replace("\n", " ")
+
     for p in papers:
         row = "| " + " | ".join(
-            [
-                p.get("title", "N/A"),
-                p.get("methodology", "N/A"),
-                p.get("dataset", "N/A"),
-                p.get("metrics", "N/A"),
-                p.get("results", "N/A"),
-            ]
+            cell(p.get(k)) for k in
+            ("title", "methodology", "dataset", "metrics", "results")
         ) + " |"
         rows.append(row)
     return "\n".join(rows)
@@ -560,25 +609,55 @@ def execute_tool(name: str, arguments: dict[str, Any], memory_manager=None) -> s
     if name == "compare_papers":
         return _compare_papers(papers=arguments["papers"])
 
-    # Tools that are handled by the LLM itself (the model generates the
-    # content and we just acknowledge the call).
-    if name in (
-        "analyze_paper",
-        "suggest_experiments",
-        "generate_code",
-        "improve_writing",
-        "generate_viva_questions",
-        "generate_thesis_outline",
-        "write_chapter_draft",
-        "generate_citations",
-        "paraphrase_text",
-        "generate_abstract",
-        "generate_research_timeline",
-    ):
-        # These are "thinking" tools — the LLM produces the output as part
-        # of its response.  We return a confirmation so the model can
-        # proceed with its chain-of-thought.
-        return json.dumps({"status": "ok", "note": f"Processed by model: {name}"})
+    if name == "generate_citations":
+        # Real local formatting; missing fields are marked, never invented.
+        from agent.export import format_citation
+        style = str(arguments.get("style", "apa")).lower()
+        if style not in ("apa", "ieee", "harvard"):
+            style = "apa"
+        papers = arguments.get("papers") or []
+        citations = [format_citation(p, style, i) for i, p in enumerate(papers, 1)]
+        return json.dumps(
+            {"style": style, "citations": citations,
+             "note": "Present these citations as-is. Fields marked [missing] "
+                     "were not supplied — do not invent them."},
+            ensure_ascii=False,
+        )
+
+    # Writing/analysis tools: there is no separate generator behind them,
+    # so instruct the model to produce the full output itself, now, from
+    # the inputs it passed — instead of returning an empty "ok".
+    _PRODUCE = {
+        "analyze_paper": "a structured analysis (problem, methodology, dataset, metrics, key results, limitations, contributions) of the supplied paper text",
+        "suggest_experiments": "concrete experiment designs with baselines, metrics, datasets and risks for the supplied topic",
+        "generate_code": "the complete, runnable code for the supplied task, in a fenced code block with brief usage notes",
+        "improve_writing": "the supplied text rewritten in the requested style, followed by a short list of what changed",
+        "generate_viva_questions": "the requested number of viva questions, each with why it may be asked and a strong-answer strategy",
+        "generate_thesis_outline": "a complete thesis outline with chapter titles, section headings and a brief description per section",
+        "write_chapter_draft": "the full chapter draft at roughly the requested length, with placeholder citations like [AuthorYear] where sources are needed",
+        "paraphrase_text": "the paraphrased text in the requested tone, preserving meaning; do not claim it is guaranteed plagiarism-free",
+        "generate_abstract": "the thesis abstract at roughly the requested word limit",
+        "generate_research_timeline": "a dated research timeline with phases, milestones and deliverables between now and the deadline",
+    }
+    if name in _PRODUCE:
+        inputs = {
+            k: (str(v)[:6000] if isinstance(v, str) else v)
+            for k, v in arguments.items()
+        }
+        return json.dumps(
+            {
+                "status": "produce_now",
+                "instruction": (
+                    f"Produce {_PRODUCE[name]} in your next message, using "
+                    "these inputs. Write the full output now — do not say a "
+                    "tool generated it, do not ask for confirmation, and do "
+                    "not invent citations, authors, years or results; mark "
+                    "anything unknown explicitly."
+                ),
+                "inputs": inputs,
+            },
+            ensure_ascii=False,
+        )
 
     if name == "save_memory" and memory_manager is not None:
         field = arguments.get("field", "").lower().strip()
